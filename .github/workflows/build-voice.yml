@@ -27,7 +27,15 @@ jobs:
           OPUS_DIR=$(dirname "$(find work/opus -maxdepth 2 -name CMakeLists.txt | head -1)")
           echo "OPUS_DIR=$OPUS_DIR" >> "$GITHUB_ENV"
       - name: Build CDRTeamVoice.dylib
-        run: bash voice/build_voice.sh "$OPUS_DIR" work/out
+        run: |
+          set -o pipefail
+          xcodebuild -version || true
+          if ! bash voice/build_voice.sh "$OPUS_DIR" work/out 2>&1 | tee build.log; then
+            # surface the failure as annotations (readable without signing in)
+            grep -iE 'error|fatal|undefined|not found' build.log | tail -15 | while IFS= read -r line; do echo "::error::$line"; done
+            tail -8 build.log | while IFS= read -r line; do echo "::error::tail: $line"; done
+            exit 1
+          fi
       - name: Checksum
         run: shasum -a 256 work/out/CDRTeamVoice.dylib | tee work/out/CDRTeamVoice.dylib.sha256
       - uses: actions/upload-artifact@v5
