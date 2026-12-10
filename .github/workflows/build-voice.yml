@@ -13,7 +13,12 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout cannot fetch from a SHA-256 repository (this one): take the commit as a tarball instead
+      - name: Get sources
+        run: |
+          curl -fsSL "https://github.com/$GITHUB_REPOSITORY/archive/$GITHUB_SHA.tar.gz" -o src.tar.gz
+          tar -xzf src.tar.gz --strip-components=1
+          ls voice
       - name: Unpack Opus source
         run: |
           mkdir -p work/opus
@@ -25,7 +30,7 @@ jobs:
         run: bash voice/build_voice.sh "$OPUS_DIR" work/out
       - name: Checksum
         run: shasum -a 256 work/out/CDRTeamVoice.dylib | tee work/out/CDRTeamVoice.dylib.sha256
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: CDRTeamVoice-dylib
           path: |
