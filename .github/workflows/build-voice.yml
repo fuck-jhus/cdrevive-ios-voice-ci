@@ -1,0 +1,35 @@
+name: Build iOS team voice dylib
+
+on:
+  workflow_dispatch:
+  push:
+    paths: ['voice/**', '.github/workflows/build-voice.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack Opus source
+        run: |
+          mkdir -p work/opus
+          unzip -q voice/opus-source.zip -d work/opus
+          # use the folder that holds CMakeLists.txt
+          OPUS_DIR=$(dirname "$(find work/opus -maxdepth 2 -name CMakeLists.txt | head -1)")
+          echo "OPUS_DIR=$OPUS_DIR" >> "$GITHUB_ENV"
+      - name: Build CDRTeamVoice.dylib
+        run: bash voice/build_voice.sh "$OPUS_DIR" work/out
+      - name: Checksum
+        run: shasum -a 256 work/out/CDRTeamVoice.dylib | tee work/out/CDRTeamVoice.dylib.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CDRTeamVoice-dylib
+          path: |
+            work/out/CDRTeamVoice.dylib
+            work/out/CDRTeamVoice.dylib.sha256
+            work/out/exports.txt
+          if-no-files-found: error
