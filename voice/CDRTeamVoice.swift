@@ -345,9 +345,9 @@ private final class TeamVoice {
         guard speaker.queued < 6, speaker.lastSequence.map({ sequence > $0 }) ?? true,
               let frame = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 5760),
               let pcm = frame.floatChannelData?[0] else { return }
-        let written = clear.withUnsafeBytes { bytes in
-            opus_decode_float(speaker.decoder, bytes.bindMemory(to: UInt8.self).baseAddress, Int32(clear.count),
-                              pcm, 5760, 0)
+        let written: Int32 = clear.withUnsafeBytes { bytes in
+            guard let data = bytes.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+            return opus_decode_float(speaker.decoder, data, Int32(clear.count), pcm, 5760, 0)
         }
         guard written > 0 else { return }
         frame.frameLength = AVAudioFrameCount(written)
@@ -405,10 +405,10 @@ private final class TeamVoice {
             let input = Array(pcm.prefix(frameSamples))
             pcm.removeFirst(frameSamples)
             var encoded = [UInt8](repeating: 0, count: maxAudioPayload - 20)
-            let written = input.withUnsafeBufferPointer { samples in
+            let written: Int32 = input.withUnsafeBufferPointer { samples in
                 encoded.withUnsafeMutableBufferPointer { buffer in
-                    opus_encode_float(encoder, samples.baseAddress, Int32(frameSamples), buffer.baseAddress,
-                                      Int32(buffer.count))
+                    guard let source = samples.baseAddress, let target = buffer.baseAddress else { return 0 }
+                    return opus_encode_float(encoder, source, Int32(frameSamples), target, Int32(buffer.count))
                 }
             }
             guard written > 0 else { continue }
