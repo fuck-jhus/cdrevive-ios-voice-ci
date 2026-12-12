@@ -8,20 +8,29 @@ private let sampleRate = 48_000
 private let frameSamples = 960
 private let maxAudioPayload = 512
 
+// Team room ("t:" / "b:") and, in battle royale rounds, the proximity room ("p:") of the same grant, like the
+// Android app (com.cubex.cdrevive.voice): the relay sends proximity audio as 0x08 uid gain payload.
 private struct VoiceGrant: Decodable {
     struct Lease: Decodable {
         let first: UInt64
         let end: UInt64
     }
 
+    struct Proximity: Decodable {
+        let room: String
+        let token: String
+        let key: String
+    }
+
     let schema: Int
     let pid: Int32
     let uid: UInt64
-    let room: String
+    let room: String?
     let host: String
     let port: UInt16
-    let token: String
-    let key: String
+    let token: String?
+    let key: String?
+    let prox: Proximity?
     let received: TimeInterval
     let mic: Bool
     let speaker: Bool
@@ -29,8 +38,21 @@ private struct VoiceGrant: Decodable {
     let sequence: Lease?
 
     private enum CodingKeys: String, CodingKey {
-        case schema, pid, uid, room, host, port, token, key, received, mic, speaker, sequence
+        case schema, pid, uid, room, host, port, token, key, prox, received, mic, speaker, sequence
         case micRevision = "mic_revision"
+    }
+
+    /** the rooms this grant can join: (room, token, key, proximity) */
+    var rooms: [(String, String, String, Bool)] {
+        var out: [(String, String, String, Bool)] = []
+        if let room, let token, let key, room.hasPrefix("t:") || room.hasPrefix("b:"),
+           !token.isEmpty, token.utf8.count < 512 {
+            out.append((room, token, key, false))
+        }
+        if let prox, prox.room.hasPrefix("p:"), !prox.token.isEmpty, prox.token.utf8.count < 512 {
+            out.append((prox.room, prox.token, prox.key, true))
+        }
+        return out
     }
 }
 
@@ -86,6 +108,7 @@ private final class Speaker {
     let decoder: OpaquePointer
     var lastSequence: UInt64?
     var queued = 0
+    var heard: TimeInterval = 0
 
     init?(node: AVAudioPlayerNode) {
         var status: Int32 = 0
@@ -97,19 +120,142 @@ private final class Speaker {
     deinit { opus_decoder_destroy(decoder) }
 }
 
+/** One relay session: the team room or the proximity room (own UDP socket, so each join answer is unambiguous). */
+@MainActor
+private final class Link {
+    let room: String
+    let host: String
+    let port: UInt16
+    let keyText: String
+    let key: SymmetricKey
+    let proximity: Bool
+    var token: String
+    private var connection: NWConnection?
+    private var endpointReady = false
+    private(set) var session: Data?
+    private var lastJoin: TimeInterval = 0
+    private var lastPing: TimeInterval = 0
+    private var lastReply: TimeInterval = 0
+    private var sentToken: String?
+    private let audio: @MainActor (Data, Int, UInt64, UInt64, Float, SymmetricKey) -> Void
+    private let failed: @MainActor (Link) -> Void
+
+    init?(room: String, host: String, port: UInt16, token: String, keyText: String, proximity: Bool,
+          audio: @escaping @MainActor (Data, Int, UInt64, UInt64, Float, SymmetricKey) -> Void,
+          failed: @escaping @MainActor (Link) -> Void) {
+        guard let bytes = Data(base64Encoded: keyText), bytes.count == 32,
+              let endpointPort = NWEndpoint.Port(rawValue: port) else { return nil }
+        self.room = room
+        self.host = host
+        self.port = port
+        self.keyText = keyText
+        self.key = SymmetricKey(data: bytes)
+        self.proximity = proximity
+        self.token = token
+        self.audio = audio
+        self.failed = failed
+        let wire = NWConnection(host: NWEndpoint.Host(host), port: endpointPort, using: .udp)
+        connection = wire
+        wire.stateUpdateHandler = { [weak self, weak wire] state in
+            DispatchQueue.main.async {
+                guard let self, let wire, self.connection === wire else { return }
+                switch state {
+                case .ready:
+                    self.endpointReady = true
+                    self.receive(wire)
+                case .failed:
+                    self.failed(self)
+                default:
+                    break
+                }
+            }
+        }
+        wire.start(queue: .main)
+    }
+
+    func matches(room: String, host: String, port: UInt16, keyText: String) -> Bool {
+        self.room == room && self.host == host && self.port == port && self.keyText == keyText
+    }
+
+    func tick(_ now: TimeInterval) {
+        guard endpointReady else { return }
+        if session != nil && now - lastReply > 12 {
+            session = nil
+            sentToken = nil
+        }
+        if (session == nil || sentToken != token) && now - lastJoin >= 2 {
+            send(Data([1]) + Data(token.utf8))
+            lastJoin = now
+            sentToken = token
+        }
+        if let session, now - lastPing >= 3 {
+            send(Data([5]) + session)
+            lastPing = now
+        }
+    }
+
+    func sendAudio(uid: UInt64, sequence: UInt64, opus: Data) {
+        guard let session, let iv = try? nonce(uid: uid, sequence: sequence),
+              let sealed = try? ChaChaPoly.seal(opus, using: key, nonce: iv) else { return }
+        send(Data([3]) + session + littleEndian(sequence, count: 4) + sealed.ciphertext + sealed.tag)
+    }
+
+    func close() {
+        if let session { send(Data([7]) + session) }
+        connection?.stateUpdateHandler = nil
+        connection?.cancel()
+        connection = nil
+        endpointReady = false
+        session = nil
+    }
+
+    private func send(_ packet: Data) {
+        connection?.send(content: packet, completion: .contentProcessed { _ in })
+    }
+
+    private func receive(_ wire: NWConnection) {
+        wire.receiveMessage { [weak self, weak wire] data, _, _, error in
+            DispatchQueue.main.async {
+                guard let self, let wire, self.connection === wire else { return }
+                if let data { self.handle(data) }
+                if error == nil { self.receive(wire) }
+                else { self.failed(self) }
+            }
+        }
+    }
+
+    private func handle(_ packet: Data) {
+        let now = ProcessInfo.processInfo.systemUptime
+        switch packet.first {
+        case 2 where packet.count == 9:
+            session = Data(packet.dropFirst())
+            lastReply = now
+        case 6 where packet.count == 1:
+            lastReply = now
+        case 10 where packet.count == 9 && Data(packet.dropFirst()) == session:
+            session = nil
+            sentToken = nil
+            lastJoin = 0
+        case 4 where !proximity && (30...(9 + maxAudioPayload)).contains(packet.count):
+            guard session != nil else { return }
+            audio(packet, 13, word(packet, offset: 1, count: 8), word(packet, offset: 9, count: 4), 1, key)
+        case 8 where proximity && (31...(10 + maxAudioPayload)).contains(packet.count):
+            guard session != nil else { return }
+            let gain = Float(packet[packet.startIndex + 9]) / 255
+            guard gain > 0 else { return }
+            audio(packet, 14, word(packet, offset: 1, count: 8), word(packet, offset: 10, count: 4), gain, key)
+        default:
+            break
+        }
+    }
+}
+
 @MainActor
 private final class TeamVoice {
     static let shared = TeamVoice()
     private var timer: Timer?
     private var grant: VoiceGrant?
-    private var connection: NWConnection?
-    private var endpointReady = false
-    private var session: Data?
-    private var key: SymmetricKey?
-    private var lastJoin: TimeInterval = 0
-    private var lastPing: TimeInterval = 0
-    private var lastReply: TimeInterval = 0
-    private var sentToken: String?
+    private var links: [Link] = []
     private var sequenceUID: UInt64?
     private var nextSequence: UInt64 = 0
     private var leaseEnd: UInt64 = 0
@@ -133,6 +279,8 @@ private final class TeamVoice {
 
     private let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("cdrevive_team_voice", isDirectory: true)
+
+    private var connected: Bool { links.contains { $0.session != nil } }
 
     func start() {
         guard timer == nil else { return }
@@ -167,29 +315,52 @@ private final class TeamVoice {
         let url = folder.appendingPathComponent("control.json")
         guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? file.close() }
-        guard let raw = try? file.read(upToCount: 8193), raw.count <= 8192,
+        guard let raw = try? file.read(upToCount: 16385), raw.count <= 16384,
               let value = try? JSONDecoder().decode(VoiceGrant.self, from: raw) else { return nil }
         let age = Date().timeIntervalSince1970 - value.received
         guard value.schema == 1, value.pid == ProcessInfo.processInfo.processIdentifier,
               value.uid > 0, value.port > 0, !value.host.isEmpty, value.host.utf8.count <= 253,
-              value.token.utf8.count > 0, value.token.utf8.count < 512,
-              (value.room.hasPrefix("t:") || value.room.hasPrefix("b:")),
-              age >= -1, age <= 34, value.mic || value.speaker else { return nil }
+              !value.rooms.isEmpty, age >= -1, age <= 34, value.mic || value.speaker else { return nil }
         return value
+    }
+
+    /** keep one link per room of the grant; a room that changed (or went away) is left */
+    private func syncLinks(_ current: VoiceGrant) {
+        let wanted = current.rooms
+        var kept: [Link] = []
+        for link in links {
+            if let room = wanted.first(where: { link.matches(room: $0.0, host: current.host, port: current.port, keyText: $0.2) }) {
+                link.token = room.1
+                kept.append(link)
+            } else {
+                link.close()
+            }
+        }
+        for room in wanted where !kept.contains(where: { $0.room == room.0 }) {
+            let link = Link(room: room.0, host: current.host, port: current.port, token: room.1, keyText: room.2,
+                            proximity: room.3,
+                            audio: { packet, offset, uid, sequence, gain, key in
+                                TeamVoice.shared.play(packet, offset: offset, uid: uid, sequence: sequence, gain: gain, key: key)
+                            },
+                            failed: { link in TeamVoice.shared.drop(link) })
+            if let link { kept.append(link) }
+        }
+        links = kept
+    }
+
+    private func drop(_ link: Link) {
+        link.close()
+        links.removeAll { $0 === link }
     }
 
     private func tick() {
         guard UIApplication.shared.applicationState == .active else { return }
-        guard let current = readGrant(), let bytes = Data(base64Encoded: current.key), bytes.count == 32 else {
-            if connection != nil || audio != nil { leave() }
+        guard let current = readGrant() else {
+            if !links.isEmpty || audio != nil { leave() }
             return
         }
-        if grant?.host != current.host || grant?.port != current.port || grant?.room != current.room ||
-            grant?.key != current.key || grant?.uid != current.uid {
-            leave()
-            key = SymmetricKey(data: bytes)
-            connect(to: current)
-        }
+        if grant?.uid != current.uid { leave() }
+        syncLinks(current)
         if sequenceUID != current.uid {
             sequenceUID = current.uid
             nextSequence = 0
@@ -209,25 +380,11 @@ private final class TeamVoice {
         let wantMicrophone = current.mic && current.micRevision > blockedMicRevision
         setStatus(wantMicrophone && leaseEnd < nextSequence + 1100)
         let now = ProcessInfo.processInfo.systemUptime
-        if endpointReady {
-            if session != nil && now - lastReply > 12 {
-                session = nil
-                sentToken = nil
-            }
-            if (session == nil || sentToken != current.token) && now - lastJoin >= 2 {
-                send(Data([1]) + Data(current.token.utf8))
-                lastJoin = now
-                sentToken = current.token
-            }
-            if let session, now - lastPing >= 3 {
-                send(Data([5]) + session)
-                lastPing = now
-            }
-        }
+        for link in links { link.tick(now) }
 
-        if wantMicrophone && session != nil { askForMicrophone(revision: current.micRevision) }
-        let capture = wantMicrophone && permissionGranted && session != nil && nextSequence < leaseEnd
-        let playing = current.speaker && session != nil
+        if wantMicrophone && connected { askForMicrophone(revision: current.micRevision) }
+        let capture = wantMicrophone && permissionGranted && connected && nextSequence < leaseEnd
+        let playing = current.speaker && connected
         if !playing && !capture {
             if audio != nil { stopAudio() }
         } else if (audio == nil || inputTap != capture) && now >= audioRetryAt {
@@ -269,79 +426,31 @@ private final class TeamVoice {
         }
     }
 
-    private func connect(to current: VoiceGrant) {
-        guard let port = NWEndpoint.Port(rawValue: current.port) else { return }
-        let wire = NWConnection(host: NWEndpoint.Host(current.host), port: port, using: .udp)
-        connection = wire
-        wire.stateUpdateHandler = { [weak self, weak wire] state in
-            DispatchQueue.main.async {
-                guard let self, let wire, self.connection === wire else { return }
-                switch state {
-                case .ready:
-                    self.endpointReady = true
-                    self.receive(wire)
-                case .failed:
-                    self.leave()
-                default:
-                    break
-                }
-            }
+    /** a speaker for this player: a free player node, else the one that has been quiet the longest (> 1 s) */
+    private func speaker(for uid: UInt64, now: TimeInterval) -> Speaker? {
+        if let known = speakers[uid] { return known }
+        if speakers.count < players.count, let new = Speaker(node: players[speakers.count]) {
+            speakers[uid] = new
+            return new
         }
-        wire.start(queue: .main)
+        guard let oldest = speakers.min(by: { $0.value.heard < $1.value.heard }), now - oldest.value.heard > 1,
+              let new = Speaker(node: oldest.value.node) else { return nil }
+        let old = oldest.value
+        speakers[oldest.key] = nil
+        old.node.stop()
+        old.node.play()
+        speakers[uid] = new
+        return new
     }
 
-    private func send(_ packet: Data) {
-        connection?.send(content: packet, completion: .contentProcessed { _ in })
-    }
-
-    private func receive(_ wire: NWConnection) {
-        wire.receiveMessage { [weak self, weak wire] data, _, _, error in
-            DispatchQueue.main.async {
-                guard let self, let wire, self.connection === wire else { return }
-                if let data { self.handle(data) }
-                if error == nil { self.receive(wire) }
-                else { self.leave() }
-            }
-        }
-    }
-
-    private func handle(_ packet: Data) {
-        let now = ProcessInfo.processInfo.systemUptime
-        switch packet.first {
-        case 2 where packet.count == 9:
-            session = Data(packet.dropFirst())
-            lastReply = now
-        case 6 where packet.count == 1:
-            lastReply = now
-        case 10 where packet.count == 9 && Data(packet.dropFirst()) == session:
-            session = nil
-            sentToken = nil
-            lastJoin = 0
-        case 4 where (30...(9 + maxAudioPayload)).contains(packet.count):
-            guard let grant, grant.speaker, session != nil else { return }
-            let uid = word(packet, offset: 1, count: 8)
-            let sequence = word(packet, offset: 9, count: 4)
-            if uid > 0, uid != grant.uid { play(packet, uid: uid, sequence: sequence) }
-        default:
-            break
-        }
-    }
-
-    private func play(_ packet: Data, uid: UInt64, sequence: UInt64) {
-        guard let key, let format = outputFormat,
+    private func play(_ packet: Data, offset: Int, uid: UInt64, sequence: UInt64, gain: Float, key: SymmetricKey) {
+        guard let grant, grant.speaker, uid > 0, uid != grant.uid, let format = outputFormat,
               let iv = try? nonce(uid: uid, sequence: sequence),
-              let box = try? ChaChaPoly.SealedBox(nonce: iv, ciphertext: packet.dropFirst(13).dropLast(16),
+              let box = try? ChaChaPoly.SealedBox(nonce: iv, ciphertext: packet.dropFirst(offset).dropLast(16),
                                                   tag: packet.suffix(16)),
               let clear = try? ChaChaPoly.open(box, using: key) else { return }
-        let speaker: Speaker
-        if let known = speakers[uid] {
-            speaker = known
-        } else if speakers.count < players.count, let new = Speaker(node: players[speakers.count]) {
-            speakers[uid] = new
-            speaker = new
-        } else {
-            return
-        }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let speaker = speaker(for: uid, now: now) else { return }
         guard speaker.queued < 6, speaker.lastSequence.map({ sequence > $0 }) ?? true,
               let frame = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 5760),
               let pcm = frame.floatChannelData?[0] else { return }
@@ -350,8 +459,12 @@ private final class TeamVoice {
             return opus_decode_float(speaker.decoder, data, Int32(clear.count), pcm, 5760, 0)
         }
         guard written > 0 else { return }
+        if gain < 1 {
+            for index in 0..<Int(written) { pcm[index] *= gain }
+        }
         frame.frameLength = AVAudioFrameCount(written)
         speaker.lastSequence = sequence
+        speaker.heard = now
         speaker.queued += 1
         speaker.node.scheduleBuffer(frame, completionCallbackType: .dataPlayedBack) { [weak speaker] _ in
             DispatchQueue.main.async {
@@ -385,7 +498,7 @@ private final class TeamVoice {
             }
             inputTap = true
         }
-        players = (0..<7).map { _ in
+        players = (0..<10).map { _ in
             let node = AVAudioPlayerNode()
             engine.attach(node)
             engine.connect(node, to: engine.mainMixerNode, format: format)
@@ -399,7 +512,7 @@ private final class TeamVoice {
     private func record(_ samples: [Float], generation: Int) {
         guard generation == audioGeneration, UIApplication.shared.applicationState == .active,
               let grant, grant.mic, grant.micRevision > blockedMicRevision,
-              let encoder, let session, let key, nextSequence < leaseEnd else { return }
+              let encoder, connected, nextSequence < leaseEnd else { return }
         pcm.append(contentsOf: samples)
         while pcm.count >= frameSamples && nextSequence < leaseEnd {
             let input = Array(pcm.prefix(frameSamples))
@@ -414,9 +527,9 @@ private final class TeamVoice {
             guard written > 0 else { continue }
             let sequence = nextSequence
             nextSequence += 1
-            guard let iv = try? nonce(uid: grant.uid, sequence: sequence),
-                  let sealed = try? ChaChaPoly.seal(Data(encoded.prefix(Int(written))), using: key, nonce: iv) else { continue }
-            send(Data([3]) + session + littleEndian(sequence, count: 4) + sealed.ciphertext + sealed.tag)
+            // one sequence number for both rooms: each room has its own key, so no nonce repeats under one key
+            let opus = Data(encoded.prefix(Int(written)))
+            for link in links { link.sendAudio(uid: grant.uid, sequence: sequence, opus: opus) }
         }
     }
 
@@ -441,16 +554,9 @@ private final class TeamVoice {
     }
 
     private func leave() {
-        if let session { send(Data([7]) + session) }
-        connection?.stateUpdateHandler = nil
-        connection?.cancel()
-        connection = nil
-        endpointReady = false
-        session = nil
+        for link in links { link.close() }
+        links.removeAll()
         grant = nil
-        key = nil
-        sentToken = nil
-        lastJoin = 0
         statusRequest = nil
         stopAudio()
     }
