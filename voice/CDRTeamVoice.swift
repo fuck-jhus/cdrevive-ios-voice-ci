@@ -36,11 +36,18 @@ private struct VoiceGrant: Decodable {
     let speaker: Bool
     let micRevision: Int
     let sequence: Lease?
+    // 5750.64, the CDRevive voice panel of the Android app: volume 0-200 %, players muted for you, push to talk
+    // (talk is false while the TALK button is up). All optional: older game scripts leave them out.
+    let volume: Int?
+    let muted: [UInt64]?
+    let talk: Bool?
 
     private enum CodingKeys: String, CodingKey {
-        case schema, pid, uid, room, host, port, token, key, prox, received, mic, speaker, sequence
+        case schema, pid, uid, room, host, port, token, key, prox, received, mic, speaker, sequence, volume, muted, talk
         case micRevision = "mic_revision"
     }
+
+    var gain: Float { Float(max(0, min(200, volume ?? 100))) / 100 }
 
     /** the rooms this grant can join: (room, token, key, proximity) */
     var rooms: [(String, String, String, Bool)] {
@@ -259,7 +266,8 @@ private final class TeamVoice {
     private var sequenceUID: UInt64?
     private var nextSequence: UInt64 = 0
     private var leaseEnd: UInt64 = 0
-    private var statusRequest: Bool?
+    private var statusWritten: Data?
+    private var lastSent: TimeInterval = 0
     private var blockedMicRevision = -1
     private var requireFreshMicrophoneTap = false
     private var requestedMicRevision = -1
@@ -357,6 +365,7 @@ private final class TeamVoice {
         guard UIApplication.shared.applicationState == .active else { return }
         guard let current = readGrant() else {
             if !links.isEmpty || audio != nil { leave() }
+            setStatus(false, now: ProcessInfo.processInfo.systemUptime)
             return
         }
         if grant?.uid != current.uid { leave() }
@@ -378,8 +387,8 @@ private final class TeamVoice {
         }
 
         let wantMicrophone = current.mic && current.micRevision > blockedMicRevision
-        setStatus(wantMicrophone && leaseEnd < nextSequence + 1100)
         let now = ProcessInfo.processInfo.systemUptime
+        setStatus(wantMicrophone && leaseEnd < nextSequence + 1100, now: now)
         for link in links { link.tick(now) }
 
         if wantMicrophone && connected { askForMicrophone(revision: current.micRevision) }
@@ -398,13 +407,18 @@ private final class TeamVoice {
         for player in players { player.volume = playing ? 1 : 0 }
     }
 
-    private func setStatus(_ needSequence: Bool) {
-        guard statusRequest != needSequence else { return }
-        let contents: [String: Any] = ["pid": ProcessInfo.processInfo.processIdentifier, "need_sequence": needSequence]
-        guard let data = try? JSONSerialization.data(withJSONObject: contents) else { return }
+    /** status.json for the game script: sequence lease request, plus the voice panel's state (who is speaking) */
+    private func setStatus(_ needSequence: Bool, now: TimeInterval) {
+        let speaking = speakers.filter { now - $0.value.heard < 0.5 }.map { String($0.key) }.sorted()
+        let contents: [String: Any] = ["pid": ProcessInfo.processInfo.processIdentifier, "need_sequence": needSequence,
+                                       "connected": connected, "nearby": links.contains { $0.proximity && $0.session != nil },
+                                       "transmitting": now - lastSent < 0.5, "speaking": speaking,
+                                       "microphone": permissionGranted || permissionPending || requestedMicRevision < 0]
+        guard let data = try? JSONSerialization.data(withJSONObject: contents, options: .sortedKeys),
+              data != statusWritten else { return }
         do {
             try data.write(to: folder.appendingPathComponent("status.json"), options: .atomic)
-            statusRequest = needSequence
+            statusWritten = data
         } catch { /* The next tick retries if login has not created the folder yet. */ }
     }
 
@@ -444,7 +458,8 @@ private final class TeamVoice {
     }
 
     private func play(_ packet: Data, offset: Int, uid: UInt64, sequence: UInt64, gain: Float, key: SymmetricKey) {
-        guard let grant, grant.speaker, uid > 0, uid != grant.uid, let format = outputFormat,
+        guard let grant, grant.speaker, uid > 0, uid != grant.uid, !(grant.muted ?? []).contains(uid),
+              let format = outputFormat,
               let iv = try? nonce(uid: uid, sequence: sequence),
               let box = try? ChaChaPoly.SealedBox(nonce: iv, ciphertext: packet.dropFirst(offset).dropLast(16),
                                                   tag: packet.suffix(16)),
@@ -459,8 +474,9 @@ private final class TeamVoice {
             return opus_decode_float(speaker.decoder, data, Int32(clear.count), pcm, 5760, 0)
         }
         guard written > 0 else { return }
-        if gain < 1 {
-            for index in 0..<Int(written) { pcm[index] *= gain }
+        let level = gain * grant.gain
+        if level != 1 {
+            for index in 0..<Int(written) { pcm[index] = max(-1, min(1, pcm[index] * level)) }
         }
         frame.frameLength = AVAudioFrameCount(written)
         speaker.lastSequence = sequence
@@ -513,6 +529,10 @@ private final class TeamVoice {
         guard generation == audioGeneration, UIApplication.shared.applicationState == .active,
               let grant, grant.mic, grant.micRevision > blockedMicRevision,
               let encoder, connected, nextSequence < leaseEnd else { return }
+        guard grant.talk != false else {
+            pcm.removeAll(keepingCapacity: true)    // push to talk: TALK is up
+            return
+        }
         pcm.append(contentsOf: samples)
         while pcm.count >= frameSamples && nextSequence < leaseEnd {
             let input = Array(pcm.prefix(frameSamples))
@@ -530,6 +550,7 @@ private final class TeamVoice {
             // one sequence number for both rooms: each room has its own key, so no nonce repeats under one key
             let opus = Data(encoded.prefix(Int(written)))
             for link in links { link.sendAudio(uid: grant.uid, sequence: sequence, opus: opus) }
+            lastSent = ProcessInfo.processInfo.systemUptime
         }
     }
 
@@ -557,7 +578,6 @@ private final class TeamVoice {
         for link in links { link.close() }
         links.removeAll()
         grant = nil
-        statusRequest = nil
         stopAudio()
     }
 }
